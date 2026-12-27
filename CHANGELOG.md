@@ -19,5 +19,7 @@
 - Included the two marble-branch fixes, adapted for MT6833:
   - Ignore stale `apdo_max`/`power_max` on SDP/non-fast ports unless a real PD/PPS/fast-charge handshake is active (checks MTK `usb/pd_authentication` and `usb/pd_active` in addition to QCOM nodes). On MTK the live battery-side wattage fallback remains available for genuine non-PD adapters.
   - Replaced the 200 ms charge-limit polling loop with the Condvar-based monitor (`run_monitor_loop`, waking on limit state/value changes and otherwise every 2 s).
+- Charger HAL release files/install paths are targeted at the `/odm` partition (`/odm/bin/hw`, `/odm/etc/init`, `/odm/etc/vintf/manifest`, `/(odm|vendor/odm)/` file contexts).
+- SELinux rules/release notes are documented for vendor sepolicy 31.0 (vndk 31 / Android 12 vendor); source `.te` rules are version-agnostic.
 - **Unchanged:** the author's `antikang_or_die()` gate and `ro.hoshikv.support=1` / `ro.kvports.wattage=1` watermark requirement. Provision both properties before starting the service.
 - Build-tested with `cargo check`; on-device testing is still required.

@@ -257,13 +257,13 @@ The result is a stripped arm64 PIE executable that links only `libc.so` and
 1. Install the binary at:
 
    ```
-   /vendor/bin/hw/vendor.oplus.hardware.charger-V10-service
+   /odm/bin/hw/vendor.oplus.hardware.charger-V10-service
    ```
 
 2. Add an init service entry, for example:
 
    ```
-   service vendor.oplus.charger /vendor/bin/hw/vendor.oplus.hardware.charger-V10-service
+   service vendor.oplus.charger /odm/bin/hw/vendor.oplus.hardware.charger-V10-service
        class hal
        user root
        group system
@@ -311,7 +311,7 @@ The HAL does not set these properties itself. They must already exist when the
 service starts. add them in the ROM:
 
 ```
-/vendor/build.prop
+/odm/etc/build.prop
 ro.hoshikv.support=1
 ro.kvports.wattage=1
 ```
