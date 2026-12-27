@@ -1,6 +1,8 @@
 # vendor_oplus-hardware-charger
 
-Rust AIDL HAL for OPlus charging on Xiaomi devices (ICharger V10).
+Rust AIDL HAL for OPlus charging on Xiaomi devices (ICharger V10), adapted for
+the POCO M4 Pro 5G (`evergreen` / `evergo`, MediaTek MT6833) and retaining the
+upstream Qualcomm fallback paths.
 
 It implements `vendor.oplus.hardware.charger.ICharger` version 10
 (`@VintfStability`) and registers the instance:
@@ -16,6 +18,36 @@ depend on `libbinder_ndk`. The only required shared libraries are `libc.so` and
 
 > This HAL reports charging state and applies the charge limit. It does not
 > replace the kernel charger driver or the charging IC firmware.
+
+## POCO M4 Pro 5G (evergreen / evergo) notes
+
+The MT6833 kernel (`drivers/power/supply/mediatek/charger/mtk_chg_type_det.c`
+and `.../battery/mtk_battery.c`) exposes a MediaTek power-supply layout. This
+branch adds those paths before the Qualcomm ones:
+
+| Purpose | MT6833 sysfs node |
+|---|---|
+| Plugged / charger online | `/sys/class/power_supply/charger/online` (fallback `ac/online`, `usb/online`, battery status) |
+| PD/PPS adapter max wattage | `/sys/class/power_supply/usb/apdo_max` (watts) |
+| Quick charge class | `/sys/class/power_supply/usb/quick_charge_type` (`0` normal, `1` fast, `2` flash, `3` turbo) |
+| Real charger type | `/sys/class/power_supply/usb/real_type` (`USB_DCP`, `USB_HVDCP`, `USB_PD`, ...) |
+| Charge limit suspend | `/sys/class/power_supply/battery/input_suspend` (`1` = suspend, `0` = resume) |
+| Decimal SoC | `/sys/class/power_supply/battery/soc_decimal` (already `0..99`, not rescaled on MTK) |
+| Battery gauge | `/sys/class/power_supply/battery/{capacity,current_now,voltage_now,charge_full,temp,...}` |
+
+MTK's `usb/online` is only `1` for USB host/data ports, so the HAL uses
+`charger/online` (with battery status fallback) to detect a charger. Data-only
+ports (`real_type = USB/CDP/SDP`) are still reported as not charging.
+
+For non-PD chargers (such as the stock 33W adapter) there is no wattage node;
+the HAL derives live charging power from
+`battery/current_now (uA) * battery/voltage_now (uV) / 1e12`. PD/PPS adapters
+report `apdo_max` directly. Wattage is therefore live battery-side power rather
+than a calibrated adapter rating.
+
+The author's `antikang_or_die()` anti-tamper gate is retained unchanged in this
+branch; make sure the watermark properties are provisioned before starting the
+service (see the Antikang section below).
 
 ## Features
 
@@ -133,7 +165,8 @@ or a multi-field payload containing the limit is accepted.
 When the target is reached, the HAL writes:
 
 ```
-/sys/class/qcom-battery/input_suspend = 1
+/sys/class/power_supply/battery/input_suspend = 1   # MediaTek / POCO M4 Pro 5G
+/sys/class/qcom-battery/input_suspend = 1           # Qualcomm fallback
 ```
 
 Charging resumes by writing `0`. To avoid short charge/discharge cycles:
@@ -327,6 +360,13 @@ The service domain needs:
 - `sys_boot` capability plus a `syscall` allow rule for the raw `reboot(2)`
   fallback
 - `unlink` permission on its own executable file type
+
+## Deployment on POCO M4 Pro 5G
+
+The helper files for this device live in the parent integration guide
+(`evergreen/`): init service, VINTF fragment and sepolicy starter. `input_suspend`
+is already chowned/chmodded by the stock everpal/evergo `init.project.rc`
+(`/sys/class/power_supply/battery/input_suspend`, `0777 system system`).
 
 ## License
 

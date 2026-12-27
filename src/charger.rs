@@ -7,8 +7,9 @@
 #![allow(non_snake_case)]
 
 use std::fs;
+use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 fn hook_log(_msg: &str) {}
 
@@ -26,9 +27,10 @@ const DECIMAL_IDLE_INTERVAL: f64 = 1.0;
 const DECIMAL_WRAP_HOLD_SECS: f64 = 5.0;
 
 const SOC_DECIMAL_PATHS: &[&str] = &[
+    // MediaTek MT6833 (POCO M4 Pro 5G / evergreen)
+    "/sys/class/power_supply/battery/soc_decimal",
     "/sys/class/qcom-battery/soc_decimal",
     "/sys/class/power_supply/bms/soc_decimal",
-    "/sys/class/power_supply/battery/soc_decimal",
 ];
 
 
@@ -45,6 +47,8 @@ const CHARGE_START_THRESHOLD_PATHS: &[&str] = &[
     "/sys/class/qcom-battery/charge_control_start_threshold",
 ];
 const CHARGE_INPUT_SUSPEND_PATHS: &[&str] = &[
+    // MediaTek MT6833 battery driver exposes input_suspend here (0664 in stock init).
+    "/sys/class/power_supply/battery/input_suspend",
     "/sys/class/qcom-battery/input_suspend",
 ];
 const CHARGE_LIMIT_RESUME_DELTA: i32 = 5;
@@ -54,6 +58,14 @@ const RESUME_COOLDOWN_SECS: u64 = 60;
 
 fn read_raw(path: &str) -> Option<String> {
     fs::read_to_string(path).ok()
+}
+
+/// True when the MediaTek power-supply layout is present (POCO M4 Pro 5G / MT6833).
+fn is_mtk_charger() -> bool {
+    Path::new("/sys/class/power_supply/usb/real_type").exists()
+        || Path::new("/sys/class/power_supply/usb/quick_charge_type").exists()
+        || Path::new("/sys/class/power_supply/charger/online").exists()
+        || Path::new("/sys/class/power_supply/battery/input_suspend").exists()
 }
 
 
@@ -240,31 +252,55 @@ impl Charger {
 
     fn get_apdo_power_w(&self) -> i32 {
         read_positive_int_any(&[
-            "/sys/class/qcom-battery/apdo_max",
+            // MTK mt_chg_type_det exposes apdo_max in watts under the `usb` psy.
             "/sys/class/power_supply/usb/apdo_max",
+            "/sys/class/qcom-battery/apdo_max",
         ])
     }
 
     fn get_adapter_power_w(&self) -> i32 {
-        read_positive_int_any(&[
+        // MTK / POCO M4 Pro 5G: apdo_max (watts) is populated for PD/PPS adapters.
+        let reported = read_positive_int_any(&[
+            "/sys/class/power_supply/usb/apdo_max",
             "/sys/class/qcom-battery/apdo_max",
             "/sys/class/qcom-battery/power_max",
-            "/sys/class/power_supply/usb/apdo_max",
             "/sys/class/power_supply/usb/power_max",
             "/sys/class/qcom-battery/referance_power",
-        ])
+        ]);
+        if reported > 0 {
+            return reported.clamp(1, 200);
+        }
+
+        // Non-PD MTK chargers (e.g. Xiaomi 33W) do not publish a wattage node.
+        // Derive the live charging power from the fuel gauge: battery current_now is
+        // in uA and voltage_now in uV, so uA * uV / 1e12 = watts.
+        let current_ua = read_long("/sys/class/power_supply/battery/current_now")
+            .unwrap_or(0)
+            .abs();
+        let voltage_uv = read_long("/sys/class/power_supply/battery/voltage_now")
+            .unwrap_or(0)
+            .abs();
+        if current_ua > 0 && voltage_uv > 0 {
+            let watts = ((current_ua as i128 * voltage_uv as i128 + 500_000_000_000i128)
+                / 1_000_000_000_000i128) as i32;
+            if watts > 0 && watts <= 200 {
+                return watts;
+            }
+        }
+        0
     }
 
     fn get_quick_charge_type(&self) -> String {
         read_string_any(&[
-            "/sys/class/qcom-battery/quick_charge_type",
             "/sys/class/power_supply/usb/quick_charge_type",
+            "/sys/class/qcom-battery/quick_charge_type",
             "/sys/class/power_supply/battery/quick_charge_type",
         ])
     }
 
     fn get_usb_real_type(&self) -> String {
         read_string_any(&[
+            "/sys/class/power_supply/usb/real_type",
             "/sys/class/qcom-battery/usb_real_type",
             "/sys/class/power_supply/usb/type",
         ])
@@ -282,7 +318,25 @@ impl Charger {
     }
 
     fn get_usb_online(&self) -> i32 {
-        read_int_or("/sys/class/power_supply/usb/online", 0)
+        // MTK: `charger/online` is 1 for every non-UNKNOWN charger type, while
+        // `usb/online` is only 1 for USB host/data ports. Prefer charger/ac online.
+        for p in [
+            "/sys/class/power_supply/charger/online",
+            "/sys/class/power_supply/ac/online",
+            "/sys/class/power_supply/usb/online",
+        ] {
+            if let Some(v) = read_long(p) {
+                if v != 0 {
+                    return 1;
+                }
+            }
+        }
+        let status = read_str_node("/sys/class/power_supply/battery/status");
+        if status == "Charging" || status == "Full" {
+            1
+        } else {
+            0
+        }
     }
 
     fn is_data_port_usb_type(value: &str) -> bool {
@@ -294,8 +348,8 @@ impl Charger {
 
 
 
-    fn is_data_port_only(&self, usb_real: &str, pw: i32) -> bool {
-        pw <= 0 && Self::is_data_port_usb_type(usb_real)
+    fn is_data_port_only(&self, usb_real: &str, _pw: i32) -> bool {
+        Self::is_data_port_usb_type(usb_real)
     }
 
     fn classify_fast_charge(&self) -> i32 {
@@ -388,51 +442,52 @@ impl Charger {
     }
 
     fn is_fast_charging(&self) -> bool {
-        let online = self.get_usb_online() != 0;
-        if !online {
+        if self.get_usb_online() == 0 {
             return false;
         }
         let pw = self.get_adapter_power_w();
+        if self.is_data_port_only(&self.get_usb_real_type(), pw) {
+            return false;
+        }
         if pw >= 10 {
             return true;
         }
-        !self.is_data_port_only(&self.get_usb_real_type(), pw)
-            && (self.fast_type() > 0
-                || self.get_fastchg_mode() != 0
-                || self.get_sport_mode() != 0)
+        self.fast_type() > 0
+            || self.get_fastchg_mode() != 0
+            || self.get_sport_mode() != 0
     }
 
     fn is_svooc_active(&self) -> bool {
-        let online = self.get_usb_online() != 0;
-        if !online {
+        if self.get_usb_online() == 0 {
             return false;
         }
         let pw = self.get_adapter_power_w();
+        if self.is_data_port_only(&self.get_usb_real_type(), pw) {
+            return false;
+        }
         if pw >= 20 {
             return true;
         }
-        !self.is_data_port_only(&self.get_usb_real_type(), pw)
-            && (self.fast_type() >= 2
-                || self.get_fastchg_mode() != 0
-                || self.get_sport_mode() != 0)
+        self.fast_type() >= 2
+            || self.get_fastchg_mode() != 0
+            || self.get_sport_mode() != 0
     }
 
     fn is_pps_active(&self) -> bool {
-        let online = self.get_usb_online() != 0;
-        if !online {
+        if self.get_usb_online() == 0 {
+            return false;
+        }
+        let usb_real = self.get_usb_real_type();
+        let pw = self.get_adapter_power_w();
+        if self.is_data_port_only(&usb_real, pw) {
             return false;
         }
         let apdo = self.get_apdo_power_w();
         if apdo > 0 {
             return true;
         }
-        let pw = self.get_adapter_power_w();
         if pw >= 20 {
             return true;
-        }
-        let usb_real = self.get_usb_real_type();
-        if self.is_data_port_only(&usb_real, pw) {
-            return false;
         }
         let usb = usb_real.to_lowercase();
         let quick = self.get_quick_charge_type().to_lowercase();
@@ -449,6 +504,11 @@ impl Charger {
 
     fn power_available(&self) -> bool {
         if self.get_usb_online() == 0 {
+            return false;
+        }
+        let apdo = self.get_apdo_power_w();
+        let usb_real = self.get_usb_real_type();
+        if self.is_data_port_only(&usb_real, apdo) {
             return false;
         }
         let pw = self.get_adapter_power_w();
@@ -558,12 +618,19 @@ impl Charger {
 
     fn apply_charge_control_limit(&self, restrict: bool) {
         let val = if restrict { "1" } else { "0" };
-        let p = CHARGE_INPUT_SUSPEND_PATHS[0];
-        let cur = read_str_node(p);
-        if cur == val {
-            return;
+        let mut wrote = false;
+        for p in CHARGE_INPUT_SUSPEND_PATHS {
+            if read_raw(p).is_none() {
+                continue;
+            }
+            wrote = true;
+            if read_str_node(p) != val {
+                write_string(p, val);
+            }
         }
-        write_string(p, val);
+        if !wrote {
+            hook_log("charger-limit: no input_suspend node found");
+        }
     }
 
     pub fn monitor_tick(&self) {
@@ -673,39 +740,47 @@ impl Charger {
         // Scale raw soc_decimal by charge_full_design / charge_full and gently calibrate
         // against observed wrap peaks so the UI smoothly reaches ~99 right before capacity +1.
         let mut shown = if let Some(raw_dec) = hw_dec {
-            let cf = read_long("/sys/class/power_supply/battery/charge_full").unwrap_or(0);
-            let cfd = read_long("/sys/class/power_supply/battery/charge_full_design").unwrap_or(0);
-            let base_max = if cf > 0 && cfd > 0 && cf < cfd {
-                ((cf * 100 + cfd / 2) / cfd).clamp(35, 100) as i32
-            } else {
-                100
-            };
-
-            if d.hw_max_dec <= 0 {
-                d.hw_max_dec = base_max;
-            }
-
-            // If capacity just ticked +1 while charging and raw_dec wrapped, refine hw_max_dec.
-            if charging
-                && d.has_last
-                && capacity == d.last_cap + 1
-                && raw_dec <= 15
-                && d.last_raw_dec >= 30
-            {
-                let observed = (d.last_raw_dec + 2).clamp(35, 100);
-                let lo = (base_max - 12).max(35);
-                let hi = (base_max + 8).min(100);
-                if observed >= lo && observed <= hi {
-                    d.hw_max_dec = ((d.hw_max_dec * 2 + observed) / 3).clamp(lo, hi);
-                }
-            }
-
-            d.last_raw_dec = raw_dec;
-            let denom = d.hw_max_dec.max(1);
-            if denom < 100 {
-                ((raw_dec * 99 + denom / 2) / denom).clamp(0, 99)
-            } else {
+            if is_mtk_charger() {
+                // MTK fuel gauge (mtk_battery.c: mtk_get_prop_soc_decimal) already returns
+                // ui_old_soc % 100 on a 0..99 scale; do not apply the Xiaomi QCOM
+                // charge_full/charge_full_design rescale here.
+                d.last_raw_dec = raw_dec;
                 raw_dec.clamp(0, 99)
+            } else {
+                let cf = read_long("/sys/class/power_supply/battery/charge_full").unwrap_or(0);
+                let cfd = read_long("/sys/class/power_supply/battery/charge_full_design").unwrap_or(0);
+                let base_max = if cf > 0 && cfd > 0 && cf < cfd {
+                    ((cf * 100 + cfd / 2) / cfd).clamp(35, 100) as i32
+                } else {
+                    100
+                };
+
+                if d.hw_max_dec <= 0 {
+                    d.hw_max_dec = base_max;
+                }
+
+                // If capacity just ticked +1 while charging and raw_dec wrapped, refine hw_max_dec.
+                if charging
+                    && d.has_last
+                    && capacity == d.last_cap + 1
+                    && raw_dec <= 15
+                    && d.last_raw_dec >= 30
+                {
+                    let observed = (d.last_raw_dec + 2).clamp(35, 100);
+                    let lo = (base_max - 12).max(35);
+                    let hi = (base_max + 8).min(100);
+                    if observed >= lo && observed <= hi {
+                        d.hw_max_dec = ((d.hw_max_dec * 2 + observed) / 3).clamp(lo, hi);
+                    }
+                }
+
+                d.last_raw_dec = raw_dec;
+                let denom = d.hw_max_dec.max(1);
+                if denom < 100 {
+                    ((raw_dec * 99 + denom / 2) / denom).clamp(0, 99)
+                } else {
+                    raw_dec.clamp(0, 99)
+                }
             }
         } else {
             // Fallback for devices without hardware soc_decimal:
@@ -986,7 +1061,7 @@ impl ICharger for Charger {
         Ok(0)
     }
     fn getPsyAcOnline(&self) -> BinderResult<i32> {
-        Ok(read_int_or("/sys/class/power_supply/usb/online", 0))
+        Ok(self.get_usb_online())
     }
     fn getPsyBatteryCC(&self) -> BinderResult<i32> {
         let mut v = read_int_node("/sys/class/power_supply/battery/cycle_count");
@@ -1042,7 +1117,11 @@ impl ICharger for Charger {
     fn getPsyInputCurrent(&self) -> BinderResult<i32> {
         let mut v = read_milli_node("/sys/class/power_supply/usb/input_current_limit", -1);
         if v < 0 {
-            v = read_milli_node("/sys/class/power_supply/usb/current_now", 0);
+            v = read_milli_node("/sys/class/power_supply/usb/current_now", -1);
+        }
+        if v < 0 {
+            // MTK `usb` psy has no current_now on this kernel; use gauge current.
+            v = read_milli_node("/sys/class/power_supply/battery/current_now", 0).abs();
         }
         Ok(v)
     }
@@ -1062,7 +1141,7 @@ impl ICharger for Charger {
         Ok(read_int_or("/sys/class/qcom-battery/cc_orientation", 0))
     }
     fn getPsyUsbOnline(&self) -> BinderResult<i32> {
-        Ok(read_int_or("/sys/class/power_supply/usb/online", 0))
+        Ok(self.get_usb_online())
     }
     fn getPsyUsbStatus(&self) -> BinderResult<i32> {
         Ok(0)
