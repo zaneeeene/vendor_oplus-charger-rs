@@ -104,9 +104,8 @@ fn main() {
     });
     let charger = Charger::new();
     let monitor = charger.clone();
-    std::thread::spawn(move || loop {
-        monitor.monitor_tick();
-        std::thread::sleep(Duration::from_millis(200));
+    std::thread::spawn(move || {
+        monitor.run_monitor_loop();
     });
     let service = BnCharger::new_binder(charger);
     if let Err(e) = rsbinder::hub::add_service(INSTANCE, service) {

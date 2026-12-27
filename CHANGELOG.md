@@ -16,5 +16,8 @@
 - MTK `battery/soc_decimal` is already `0..99`, so the QCOM `charge_full`/`charge_full_design` rescale is skipped on MTK.
 - Charge limit writes `/sys/class/power_supply/battery/input_suspend` (`1` suspend, `0` resume) in addition to the QCOM node.
 - Data-only USB ports (`USB`/`CDP`/`SDP`) are rejected before wattage/charge classification.
+- Included the two marble-branch fixes, adapted for MT6833:
+  - Ignore stale `apdo_max`/`power_max` on SDP/non-fast ports unless a real PD/PPS/fast-charge handshake is active (checks MTK `usb/pd_authentication` and `usb/pd_active` in addition to QCOM nodes). On MTK the live battery-side wattage fallback remains available for genuine non-PD adapters.
+  - Replaced the 200 ms charge-limit polling loop with the Condvar-based monitor (`run_monitor_loop`, waking on limit state/value changes and otherwise every 2 s).
 - **Unchanged:** the author's `antikang_or_die()` gate and `ro.hoshikv.support=1` / `ro.kvports.wattage=1` watermark requirement. Provision both properties before starting the service.
 - Build-tested with `cargo check`; on-device testing is still required.

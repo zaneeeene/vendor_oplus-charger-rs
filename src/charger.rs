@@ -8,8 +8,8 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 fn hook_log(_msg: &str) {}
 
@@ -224,6 +224,7 @@ pub struct Charger {
     chg_up_limit_value: Arc<Mutex<String>>,
     charge_limit_active: Arc<Mutex<bool>>,
     last_resume: Arc<Mutex<Option<Instant>>>,
+    monitor_signal: Arc<(Mutex<u64>, Condvar)>,
 }
 
 impl Charger {
@@ -247,10 +248,78 @@ impl Charger {
             chg_up_limit_value: Arc::new(Mutex::new("90".into())),
             charge_limit_active: Arc::new(Mutex::new(false)),
             last_resume: Arc::new(Mutex::new(None)),
+            monitor_signal: Arc::new((Mutex::new(0), Condvar::new())),
         }
     }
 
+    fn notify_monitor(&self) {
+        let (lock, cvar) = &*self.monitor_signal;
+        if let Ok(mut g) = lock.lock() {
+            *g = g.wrapping_add(1);
+            cvar.notify_all();
+        }
+    }
+
+    fn get_pd_verified(&self) -> i32 {
+        read_int_any(&[
+            // Qualcomm (marble)
+            "/sys/class/qcom-battery/pd_verifed",
+            "/sys/class/qcom-battery/pd_verified",
+            // MediaTek mt_chg_type_det (evergreen)
+            "/sys/class/power_supply/usb/pd_authentication",
+            "/sys/class/power_supply/usb/pd_active",
+        ])
+    }
+
+    /// On marble (SM7475), `qcom-battery/apdo_max` and `power_max` can remain non-zero
+    /// (e.g. 33) even on a plain PC USB / SDP port or standard 5V charger where
+    /// `quick_charge_type == 0`, `pd_verifed == 0`, and `fastchg_mode == 0`.
+    /// Ignore stale APDO/power_max unless a real fast-charge/PD/PPS handshake is active.
+    ///
+    /// On MT6833 the same stale-node guard applies to `usb/apdo_max`; the live
+    /// battery-side wattage fallback in `get_adapter_power_w()` is still used for
+    /// genuine non-PD adapters (e.g. standard 5V chargers).
+    fn is_stale_apdo_port(&self) -> bool {
+        if self.get_usb_online() == 0 {
+            return true;
+        }
+        if self.get_fastchg_mode() != 0
+            || self.get_sport_mode() != 0
+            || self.get_pd_verified() != 0
+        {
+            return false;
+        }
+        let qct = self.get_quick_charge_type();
+        let qct_num: i32 = qct.trim().parse().unwrap_or(-1);
+        if qct_num > 0 {
+            return false;
+        }
+        let qct_lower = qct.to_lowercase();
+        if qct_lower.contains("super")
+            || qct_lower.contains("turbo")
+            || qct_lower.contains("flash")
+            || qct_lower.contains("fast")
+            || qct_lower.contains("pd")
+            || qct_lower.contains("pps")
+        {
+            return false;
+        }
+        let usb_real = self.get_usb_real_type();
+        if Self::is_data_port_usb_type(&usb_real) {
+            return true;
+        }
+        let ul = usb_real.to_lowercase();
+        if ul.contains("pd") || ul.contains("pps") || ul.contains("hvdcp") || ul.contains("qc") {
+            return false;
+        }
+        // Standard non-PD/non-QC adapter (e.g. DCP/Unknown) with quick_charge_type == 0
+        qct_num == 0
+    }
+
     fn get_apdo_power_w(&self) -> i32 {
+        if self.is_stale_apdo_port() {
+            return 0;
+        }
         read_positive_int_any(&[
             // MTK mt_chg_type_det exposes apdo_max in watts under the `usb` psy.
             "/sys/class/power_supply/usb/apdo_max",
@@ -260,13 +329,18 @@ impl Charger {
 
     fn get_adapter_power_w(&self) -> i32 {
         // MTK / POCO M4 Pro 5G: apdo_max (watts) is populated for PD/PPS adapters.
-        let reported = read_positive_int_any(&[
-            "/sys/class/power_supply/usb/apdo_max",
-            "/sys/class/qcom-battery/apdo_max",
-            "/sys/class/qcom-battery/power_max",
-            "/sys/class/power_supply/usb/power_max",
-            "/sys/class/qcom-battery/referance_power",
-        ]);
+        // Ignore stale APDO/power_max nodes on SDP/non-fast ports (marble fix).
+        let reported = if self.is_stale_apdo_port() {
+            0
+        } else {
+            read_positive_int_any(&[
+                "/sys/class/power_supply/usb/apdo_max",
+                "/sys/class/qcom-battery/apdo_max",
+                "/sys/class/qcom-battery/power_max",
+                "/sys/class/power_supply/usb/power_max",
+                "/sys/class/qcom-battery/referance_power",
+            ])
+        };
         if reported > 0 {
             return reported.clamp(1, 200);
         }
@@ -565,6 +639,7 @@ impl Charger {
         if !suspend && was_active {
             *self.last_resume.lock().unwrap() = Some(Instant::now());
         }
+        self.notify_monitor();
     }
 
     fn set_charge_limit_state(&self, value: &str) {
@@ -583,6 +658,7 @@ impl Charger {
             *self.last_resume.lock().unwrap() = None;
             let capacity = read_int_node("/sys/class/power_supply/battery/capacity");
             if capacity < 0 {
+                self.notify_monitor();
                 return;
             }
             let suspend = self.charge_limit_target().is_some_and(|lim| capacity >= lim);
@@ -594,6 +670,7 @@ impl Charger {
                 *self.last_resume.lock().unwrap() = Some(Instant::now());
             }
         }
+        self.notify_monitor();
     }
 
     fn should_suspend(&self, capacity: i32) -> bool {
@@ -651,6 +728,31 @@ impl Charger {
         }
         // Always reconcile sysfs state so kernel/ADSP resets on USB replug cannot bypass the limit.
         self.apply_charge_control_limit(should_suspend);
+    }
+
+    pub fn run_monitor_loop(&self) {
+        let (lock, cvar) = &*self.monitor_signal;
+        let mut gen = *lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if !self.charge_limit_switch_enabled() {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while *guard == gen && !self.charge_limit_switch_enabled() {
+                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                gen = *guard;
+                continue;
+            }
+            self.monitor_tick();
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard != gen {
+                gen = *guard;
+                continue;
+            }
+            let (guard, _) = cvar
+                .wait_timeout(guard, Duration::from_secs(2))
+                .unwrap_or_else(|e| e.into_inner());
+            gen = *guard;
+        }
     }
 
 
@@ -839,6 +941,7 @@ impl Clone for Charger {
             chg_up_limit_value: Arc::clone(&self.chg_up_limit_value),
             charge_limit_active: Arc::clone(&self.charge_limit_active),
             last_resume: Arc::clone(&self.last_resume),
+            monitor_signal: Arc::clone(&self.monitor_signal),
         }
     }
 }
